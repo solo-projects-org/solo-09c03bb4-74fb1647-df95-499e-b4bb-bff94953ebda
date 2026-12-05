@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>报纸摘录隔离评测</title>
+  <style>
+    :root { --border: #d0d7de; --bg: #f6f8fa; --red: #cf222e; --green:#1a7f37; --amber:#9a6700; }
+    * { box-sizing: border-box; }
+    body { font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+           margin: 0; padding: 24px; color: #1f2328; background: #fff; }
+    h1 { font-size: 22px; margin: 0 0 4px; }
+    h2 { font-size: 16px; margin: 24px 0 10px; border-left: 4px solid #0969da; padding-left: 8px; }
+    .sub { color: #57606a; font-size: 13px; margin-bottom: 16px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; }
+    .card { border: 1px solid var(--border); border-radius: 8px; padding: 14px; background: var(--bg); }
+    .card h3 { margin: 0 0 8px; font-size: 14px; }
+    .card p { margin: 4px 0; font-size: 13px; color: #57606a; }
+    form.inline { display: inline; }
+    input[type=file] { font-size: 13px; margin-bottom: 8px; }
+    input[type=text] { font-size: 13px; padding: 4px 6px; border: 1px solid var(--border); border-radius: 6px; width: 100%; margin-bottom: 8px; }
+    button, .btn { font-size: 13px; padding: 6px 12px; border: 1px solid var(--border); border-radius: 6px;
+            background: #f6f8fa; cursor: pointer; text-decoration: none; color: #1f2328; display: inline-block; }
+    button.primary, .btn.primary { background: #0969da; border-color: #0969da; color: #fff; }
+    button.danger { color: var(--red); border-color: var(--red); }
+    table { border-collapse: collapse; width: 100%; font-size: 13px; margin-top: 8px; }
+    th, td { border: 1px solid var(--border); padding: 6px 8px; text-align: left; }
+    th { background: var(--bg); }
+    .tag { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; white-space: nowrap; }
+    .tag-qualified { background: #dafbe1; color: var(--green); }
+    .tag-quarantined { background: #ffebe9; color: var(--red); }
+    .tag-pending { background: #fff8c5; color: var(--amber); }
+    .tag-paused, .tag-rejected { background: #ffebe9; color: var(--red); }
+    .tag-active { background: #dafbe1; color: var(--green); }
+    .flash { padding: 10px 14px; border-radius: 6px; margin: 8px 0; font-size: 13px; }
+    .flash.ok { background: #dafbe1; border: 1px solid #aceebb; }
+    .flash.error { background: #ffebe9; border: 1px solid #ffcecb; }
+    .muted { color: #57606a; font-size: 12px; }
+    .issue-paused { color: var(--red); font-weight: 600; }
+    code { background: var(--bg); padding: 1px 5px; border-radius: 4px; }
+  </style>
+</head>
+<body>
+  <h1>报纸摘录隔离评测</h1>
+  <div class="sub">
+    上传训练摘录 / 评测引文清单与影印页—底本页对照表；同一报期内与评测引文共用任一底本页的训练摘录整条隔离。
+  </div>
+
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% for category, message in messages %}
+      <div class="flash {{ category }}">{{ message }}</div>
+    {% endfor %}
+  {% endwith %}
+
+  <h2>1. 数据上传与样例</h2>
+  <div class="grid">
+    <div class="card">
+      <h3>训练摘录 CSV</h3>
+      <p>列：编号、报期、影印版、起始页、终止页（整表替换，共 {{ counts.training }} 条）</p>
+      <form method="post" action="{{ url_for('main.upload_training') }}" enctype="multipart/form-data">
+        <input type="file" name="file" accept=".csv" required>
+        <button class="primary" type="submit">上传训练摘录</button>
+      </form>
+    </div>
+    <div class="card">
+      <h3>评测引文 CSV</h3>
+      <p>列：编号、报期、影印版、起始页、终止页（整表替换，共 {{ counts.eval }} 条）</p>
+      <form method="post" action="{{ url_for('main.upload_eval') }}" enctype="multipart/form-data">
+        <input type="file" name="file" accept=".csv" required>
+        <button class="primary" type="submit">上传评测引文</button>
+      </form>
+    </div>
+    <div class="card">
+      <h3>页码对照表 CSV（可整表更换）</h3>
+      <p>列：报期、影印版、影印页、底本页。同一影印页对应不同底本页时整表退回。</p>
+      <form method="post" action="{{ url_for('main.upload_mapping') }}" enctype="multipart/form-data">
+        <input type="text" name="note" placeholder="版本说明（可选）">
+        <input type="file" name="file" accept=".csv" required>
+        <button class="primary" type="submit">更换对照表</button>
+      </form>
+    </div>
+    <div class="card">
+      <h3>样例与重置</h3>
+      <p>一键载入样例清单与对照 v1，随后可试换表、试下载。</p>
+      <form class="inline" method="post" action="{{ url_for('main.load_samples') }}">
+        <button class="primary" type="submit">载入样例数据</button>
+      </form>
+      <form class="inline" method="post" action="{{ url_for('main.reset_all') }}"
+            onsubmit="return confirm('确认清空全部数据？');">
+        <button class="danger" type="submit">清空全部数据</button>
+      </form>
+    </div>
+  </div>
+
+  <h2>2. 对照版本</h2>
+  {% if active_version %}
+    <p>当前生效版本：<code>#{{ active_version.id }}</code>
+       （{{ active_version.created_at }}，说明：{{ active_version.note or '—' }}）</p>
+  {% else %}
+    <p class="muted">尚无生效对照表，请先上传或载入样例。</p>
+  {% endif %}
+  <table>
+    <tr><th>版本</th><th>状态</th><th>创建时间</th><th>说明</th><th>退回原因</th></tr>
+    {% for v in versions %}
+    <tr>
+      <td>#{{ v.id }}</td>
+      <td><span class="tag tag-{{ v.status }}">{{ '生效' if v.status == 'active' else '已退回' }}</span></td>
+      <td>{{ v.created_at }}</td>
+      <td>{{ v.note or '—' }}</td>
+      <td>{{ v.reject_reason or '—' }}</td>
+    </tr>
+    {% else %}
+    <tr><td colspan="5" class="muted">还没有任何对照版本。</td></tr>
+    {% endfor %}
+  </table>
+  <p>样例换表（可反复点击，验证成功更换与整表退回）：</p>
+  <p>
+    {% for fname, label in sample_mappings.items() %}
+      <form class="inline" method="post" action="{{ url_for('main.use_sample_mapping', filename=fname) }}">
+        <button type="submit" title="{{ label }}">{{ label }}</button>
+      </form>
+    {% endfor %}
+  </p>
+  <p class="muted">说明：退回的版本保留记录与明细供追溯，但不影响当前生效版本，供数始终按旧表继续。</p>
+
+  <h2>3. 报期状态</h2>
+  {% if data %}
+  <table>
+    <tr><th>报期</th><th>状态</th><th>原因</th></tr>
+    {% for issue, info in data.issues.items() %}
+    <tr>
+      <td>{{ issue }}</td>
+      <td>
+        {% if info.status == 'paused' %}
+          <span class="tag tag-paused">暂停供数</span>
+        {% else %}
+          <span class="tag tag-active">正常</span>
+        {% endif %}
+      </td>
+      <td class="{{ 'issue-paused' if info.status == 'paused' else '' }}">{{ info.reason or '—' }}</td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% else %}<p class="muted">载入清单和对照表后显示。</p>{% endif %}
+
+  <h2>4. 训练摘录处置</h2>
+  {% if data %}
+  <table>
+    <tr><th>编号</th><th>报期</th><th>影印版</th><th>起止页</th><th>底本页</th><th>处置</th><th>涉及题号 / 缺页</th></tr>
+    {% for t in data.training %}
+    <tr>
+      <td>{{ t.ref }}</td>
+      <td>{{ t.issue }}</td>
+      <td>{{ t.edition }}</td>
+      <td>{{ t.page_start }}–{{ t.page_end }}</td>
+      <td>{{ t.base_pages | join('、') if t.base_pages else '—' }}</td>
+      <td><span class="tag tag-{{ t.status }}">{{ status_labels[t.status] }}</span></td>
+      <td>
+        {% if t.status == 'quarantined' %}
+          共用底本页的评测题：<strong>{{ t.eval_refs | join('、') }}</strong>
+        {% elif t.status == 'pending' %}
+          缺对照影印页：{{ t.missing_pages | join('、') }}
+        {% elif t.status == 'paused' %}
+          该期暂停供数{% if t.missing_pages %}；摘录缺对照页：{{ t.missing_pages | join('、') }}{% endif %}
+        {% else %}—{% endif %}
+      </td>
+    </tr>
+    {% else %}
+    <tr><td colspan="7" class="muted">暂无训练摘录。</td></tr>
+    {% endfor %}
+  </table>
+  {% else %}<p class="muted">载入清单和对照表后显示。</p>{% endif %}
+
+  <h2>5. 评测引文对照情况</h2>
+  {% if data %}
+  <table>
+    <tr><th>编号</th><th>报期</th><th>影印版</th><th>起止页</th><th>缺对照影印页</th></tr>
+    {% for e in data.eval %}
+    <tr>
+      <td>{{ e.ref }}</td><td>{{ e.issue }}</td><td>{{ e.edition }}</td>
+      <td>{{ e.page_start }}–{{ e.page_end }}</td>
+      <td class="{{ 'issue-paused' if e.missing_pages else '' }}">
+        {{ e.missing_pages | join('、') if e.missing_pages else '—' }}
+      </td>
+    </tr>
+    {% else %}
+    <tr><td colspan="5" class="muted">暂无评测引文。</td></tr>
+    {% endfor %}
+  </table>
+  {% else %}<p class="muted">载入清单和对照表后显示。</p>{% endif %}
+
+  <h2>6. 合格摘录下载（流式 CSV）</h2>
+  {% if active_version %}
+  <p>
+    <a class="btn primary" href="{{ url_for('main.download_qualified') }}">下载合格摘录 CSV（固定对照 #{{ active_version.id }}）</a>
+    <a class="btn" href="{{ url_for('main.download_qualified', slow=1) }}">慢速下载（每行停 1 秒，便于边下边换表）</a>
+  </p>
+  <p class="muted">
+    一次下载固定使用发起时的生效版本；下载进行中换表不影响本次结果，换表成功后新发起的下载才使用新版。
+  </p>
+  {% else %}
+  <p class="muted">有生效对照表后才能下载。</p>
+  {% endif %}
+</body>
+</html>

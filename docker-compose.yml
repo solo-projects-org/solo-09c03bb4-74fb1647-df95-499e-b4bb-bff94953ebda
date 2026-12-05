@@ -1,0 +1,16 @@
+services:
+  web:
+    build: .
+    ports:
+      - "8000:8000"
+    volumes:
+      - newspaper_data:/data
+    environment:
+      NEWSPAPER_DB: /data/app.db
+      # 慢速下载每行停顿秒数，演示“边下载边换表”
+      DOWNLOAD_SLEEP: "1"
+      SECRET_KEY: "change-me-in-production"
+    restart: unless-stopped
+
+volumes:
+  newspaper_data:
