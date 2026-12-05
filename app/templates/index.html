@@ -123,7 +123,84 @@
   </p>
   <p class="muted">说明：退回的版本保留记录与明细供追溯，但不影响当前生效版本，供数始终按旧表继续。</p>
 
-  <h2>3. 报期状态</h2>
+  <h2>3. 评测引文影印版迁移</h2>
+  <div class="grid">
+    <div class="card">
+      <h3>迁移试算（选报期、原影印版、目标影印版）</h3>
+      <p>按底本页序列把原影印版引文迁入目标版：每条引文只占目标版一段连续页，
+         逐页换回底本页的序列须与原引文完全一致（重复页照算）。</p>
+      <form method="post" action="{{ url_for('main.migration_preview') }}">
+        <p style="margin:4px 0;">
+          <label style="font-size:13px;">报期
+            <select name="issue" id="mig-issue" style="font-size:13px;padding:4px 6px;border:1px solid var(--border);border-radius:6px;width:100%;">
+              {% for issue in editions_by_issue %}
+              <option value="{{ issue }}">{{ issue }}</option>
+              {% else %}
+              <option value="">（暂无评测引文）</option>
+              {% endfor %}
+            </select>
+          </label>
+        </p>
+        <p style="margin:4px 0;">
+          <label style="font-size:13px;">原影印版
+            <select name="src_edition" id="mig-src" style="font-size:13px;padding:4px 6px;border:1px solid var(--border);border-radius:6px;width:100%;"></select>
+          </label>
+        </p>
+        <p style="margin:4px 0;">
+          <label style="font-size:13px;">目标影印版
+            <select name="dst_edition" id="mig-dst" style="font-size:13px;padding:4px 6px;border:1px solid var(--border);border-radius:6px;width:100%;"></select>
+          </label>
+        </p>
+        <button class="primary" type="submit" style="margin-top:8px;">试算迁移</button>
+      </form>
+      <p class="muted">
+        缺对照、找不到等价连续页段、或目标版同题号底本页序列不同时整批退回并列出涉及题号；
+        多段命中取起页最小；同题号同序列则保留目标版原条目。
+      </p>
+    </div>
+    <div class="card">
+      <h3>迁移演示样例</h3>
+      <p>一键载入迁移专用对照与评测引文（整表替换现有评测引文，对照新增一个版本）。</p>
+      {% for fname, label in sample_migration_evals.items() %}
+      <form class="inline" method="post"
+            action="{{ url_for('main.load_migration_sample', filename=fname) }}">
+        <button type="submit" style="margin-bottom:6px;">{{ label }}</button>
+      </form>
+      {% endfor %}
+      <p class="muted">
+        成功场景选报期 <code>1936-01</code>、原 <code>甲编</code> → 目标 <code>丙编</code>；
+        冲突场景同样的选择会整批退回。
+      </p>
+    </div>
+  </div>
+  <table>
+    <tr><th>批次</th><th>时间</th><th>报期</th><th>原影印版</th><th>目标影印版</th>
+        <th>状态</th><th>对照版本</th><th>说明 / 退回原因</th></tr>
+    {% for b in migration_batches %}
+    <tr>
+      <td>#{{ b.id }}</td>
+      <td>{{ b.created_at }}</td>
+      <td>{{ b.issue }}</td>
+      <td>{{ b.src_edition }}</td>
+      <td>{{ b.dst_edition }}</td>
+      <td>
+        {% if b.status == 'applied' %}
+          <span class="tag tag-active">已迁入</span>
+        {% elif b.status == 'rejected' %}
+          <span class="tag tag-rejected">已退回</span>
+        {% else %}
+          <span class="tag tag-pending">{{ b.status }}</span>
+        {% endif %}
+      </td>
+      <td>#{{ b.mapping_version if b.mapping_version else '—' }}</td>
+      <td>{{ b.note or b.reject_reason or '—' }}</td>
+    </tr>
+    {% else %}
+    <tr><td colspan="8" class="muted">还没有迁移批次。</td></tr>
+    {% endfor %}
+  </table>
+
+  <h2>4. 报期状态</h2>
   {% if data %}
   <table>
     <tr><th>报期</th><th>状态</th><th>原因</th></tr>
@@ -143,7 +220,7 @@
   </table>
   {% else %}<p class="muted">载入清单和对照表后显示。</p>{% endif %}
 
-  <h2>4. 训练摘录处置</h2>
+  <h2>5. 训练摘录处置</h2>
   {% if data %}
   <table>
     <tr><th>编号</th><th>报期</th><th>影印版</th><th>起止页</th><th>底本页</th><th>处置</th><th>涉及题号 / 缺页</th></tr>
@@ -171,7 +248,7 @@
   </table>
   {% else %}<p class="muted">载入清单和对照表后显示。</p>{% endif %}
 
-  <h2>5. 评测引文对照情况</h2>
+  <h2>6. 评测引文对照情况</h2>
   {% if data %}
   <table>
     <tr><th>编号</th><th>报期</th><th>影印版</th><th>起止页</th><th>缺对照影印页</th></tr>
@@ -189,7 +266,7 @@
   </table>
   {% else %}<p class="muted">载入清单和对照表后显示。</p>{% endif %}
 
-  <h2>6. 合格摘录下载（流式 CSV）</h2>
+  <h2>7. 合格摘录下载（流式 CSV）</h2>
   {% if active_version %}
   <p>
     <a class="btn primary" href="{{ url_for('main.download_qualified') }}">下载合格摘录 CSV（固定对照 #{{ active_version.id }}）</a>
@@ -201,5 +278,36 @@
   {% else %}
   <p class="muted">有生效对照表后才能下载。</p>
   {% endif %}
+
+  <script>
+    // 报期 -> 该报期下含评测引文的影印版列表，驱动两个影印版下拉框联动。
+    var EDITIONS = {
+      {% for issue, editions in editions_by_issue.items() %}
+      "{{ issue }}": {{ editions | tojson }},
+      {% endfor %}
+    };
+    (function () {
+      var issueSel = document.getElementById("mig-issue");
+      var srcSel = document.getElementById("mig-src");
+      var dstSel = document.getElementById("mig-dst");
+      if (!issueSel) { return; }
+      function fillEditions() {
+        var editions = EDITIONS[issueSel.value] || [];
+        [srcSel, dstSel].forEach(function (sel, idx) {
+          sel.innerHTML = "";
+          editions.forEach(function (ed) {
+            var opt = document.createElement("option");
+            opt.value = ed;
+            opt.textContent = ed;
+            sel.appendChild(opt);
+          });
+          // 两个下拉默认选不同影印版（目标默认第二项）
+          if (editions.length > 1) { sel.selectedIndex = idx === 0 ? 0 : 1; }
+        });
+      }
+      issueSel.addEventListener("change", fillEditions);
+      fillEditions();
+    })();
+  </script>
 </body>
 </html>

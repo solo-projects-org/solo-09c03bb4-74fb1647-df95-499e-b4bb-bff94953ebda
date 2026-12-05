@@ -199,6 +199,242 @@ def main():
     # 恢复样例数据，保证页面演示可用
     client.post("/samples/load", follow_redirects=True)
 
+    print("== 9. 迁移样例载入与成功场景试算 ==")
+    r = client.post("/samples/migration/sample_eval_migration_ok.csv",
+                    follow_redirects=True)
+    check("迁移成功场景样例载入", "迁移样例已载入" in body(r))
+    with app.app_context():
+        from app.db import get_db
+        from app.logic import get_active_version_id
+        conn = get_db()
+        vid = get_active_version_id(conn)
+        check("迁移对照成为新生效版本", vid is not None and vid >= 5)
+        # 载入前甲编 4 条、丙编 1 条（同题号 E104）
+        n_jia = conn.execute(
+            "SELECT COUNT(*) c FROM entries WHERE kind='eval' AND issue='1936-01' "
+            "AND edition='甲编'").fetchone()["c"]
+        n_bing = conn.execute(
+            "SELECT COUNT(*) c FROM entries WHERE kind='eval' AND issue='1936-01' "
+            "AND edition='丙编'").fetchone()["c"]
+        check("样例：甲编 4 条、丙编 1 条", n_jia == 4 and n_bing == 1,
+              "%d/%d" % (n_jia, n_bing))
+
+    r = client.post("/migration/preview", data={
+        "issue": "1936-01", "src_edition": "甲编", "dst_edition": "丙编",
+    }, follow_redirects=False)
+    check("试算返回预览页（不跳转）", r.status_code == 200)
+    html = body(r)
+    check("预览含确认提交表单", "/migration/commit" in html)
+    check("E104 走同题号合并保留", "同题号合并保留" in html and "E104" in html)
+    check("E101 走迁入", "E101" in html)
+    # 底本页序列展示（E102 甲2-3 -> 102、102，重复页照算）
+    check("重复页序列逐位展示 102、102", html.count("102") >= 2)
+    # E103 底本 105 在丙编有两段（丙5 与 丙9），取起页最小 -> 丙 5–5
+    check("多段命中取起页最小（E103 -> 丙 5–5）",
+          ("E103" in html and "5–5" in html))
+
+    with app.app_context():
+        from app.db import get_db
+        from app.logic import plan_migration, get_active_version_id
+        conn = get_db()
+        vid = get_active_version_id(conn)
+        plan = plan_migration(conn, vid, "1936-01", "甲编", "丙编")
+        check("试算整体可迁入", plan["ok"] is True, str(plan["errors"]))
+        by_ref = {a["ref"]: a for a in plan["actions"]}
+        check("E101 迁入丙 1–2", by_ref["E101"]["kind"] == "move"
+              and (by_ref["E101"]["dst_start"], by_ref["E101"]["dst_end"]) == (1, 2),
+              str(by_ref["E101"]))
+        check("E102 重复底本页序列 [102,102] 命中丙 2–3",
+              by_ref["E102"]["base_seq"] == [102, 102]
+              and (by_ref["E102"]["dst_start"], by_ref["E102"]["dst_end"]) == (2, 3),
+              str(by_ref["E102"]))
+        check("E103 两段取最小起页 5",
+              by_ref["E103"]["dst_start"] == 5, str(by_ref["E103"]))
+        check("E104 同题号同序列=merge 且保留目标页 6–6",
+              by_ref["E104"]["kind"] == "merge"
+              and (by_ref["E104"]["dst_start"], by_ref["E104"]["dst_end"]) == (6, 6),
+              str(by_ref["E104"]))
+        fingerprint_ok = plan["fingerprint"]
+
+    print("== 10. 提交成功：撤下原版引文、写入目标版、留痕 ==")
+    r = client.post("/migration/commit", data={
+        "issue": "1936-01", "src_edition": "甲编", "dst_edition": "丙编",
+        "mapping_version": str(vid), "fingerprint": fingerprint_ok,
+    }, follow_redirects=True)
+    check("提交成功提示", "迁移成功" in body(r))
+    with app.app_context():
+        from app.db import get_db
+        conn = get_db()
+        n_jia = conn.execute(
+            "SELECT COUNT(*) c FROM entries WHERE kind='eval' AND issue='1936-01' "
+            "AND edition='甲编'").fetchone()["c"]
+        bing = conn.execute(
+            "SELECT ref, page_start, page_end FROM entries "
+            "WHERE kind='eval' AND issue='1936-01' AND edition='丙编' ORDER BY ref"
+        ).fetchall()
+        check("原影印版（甲编）引文已撤下", n_jia == 0, str(n_jia))
+        check("目标版 4 条且页段正确",
+              [(r["ref"], r["page_start"], r["page_end"]) for r in bing] ==
+              [("E101", 1, 2), ("E102", 2, 3), ("E103", 5, 5), ("E104", 6, 6)],
+              str([tuple(r) for r in bing]))
+        # E104 仍是原目标条目（未被重复插入）
+        check("E104 未重复写入",
+              conn.execute("SELECT COUNT(*) c FROM entries WHERE ref='E104'")
+              .fetchone()["c"] == 1)
+        batch = conn.execute(
+            "SELECT * FROM migration_batches ORDER BY id DESC LIMIT 1").fetchone()
+        check("迁移批次留痕为 applied", batch["status"] == "applied"
+              and batch["src_edition"] == "甲编" and batch["dst_edition"] == "丙编")
+        # 训练摘录仍在，且继续按底本页筛查（classify 可正常运行）
+        from app.logic import classify, get_active_version_id
+        result = classify(conn, get_active_version_id(conn))
+        check("迁移后训练摘录筛查照常运行",
+              len(result["training"]) >= 1 and all(
+                  t["status"] in ("qualified", "quarantined", "pending", "paused")
+                  for t in result["training"]))
+
+    print("== 11. 冲突场景：缺对照 / 无等价区间 / 同题序列不同，整批退回 ==")
+    r = client.post("/samples/migration/sample_eval_migration_conflict.csv",
+                    follow_redirects=True)
+    check("冲突场景样例载入", "迁移样例已载入" in body(r))
+    with app.app_context():
+        from app.db import get_db
+        from app.logic import plan_migration, get_active_version_id
+        conn = get_db()
+        vid = get_active_version_id(conn)
+        plan = plan_migration(conn, vid, "1936-01", "甲编", "丙编")
+        check("冲突场景试算判定不可迁入", plan["ok"] is False)
+        err_refs = {e["ref"] for e in plan["errors"]}
+        check("退回涉及 E201/E203/E204", {"E201", "E203", "E204"} <= err_refs,
+              str(err_refs))
+        reasons = {e["ref"]: e["reason"] for e in plan["errors"]}
+        check("E201 缺对照", "缺对照" in reasons["E201"], reasons["E201"])
+        check("E203 同题号序列不同", "序列不同" in reasons["E203"], reasons["E203"])
+        check("E204 找不到等价区间", "找不到" in reasons["E204"], reasons["E204"])
+        check("可迁入条目 E202/E205 仍给出试算",
+              {a["ref"] for a in plan["actions"]} == {"E202", "E205"})
+
+    r = client.post("/migration/preview", data={
+        "issue": "1936-01", "src_edition": "甲编", "dst_edition": "丙编",
+    })
+    html = body(r)
+    check("预览页列出全部退回题号",
+          all(x in html for x in ("E201", "E203", "E204")) and "整批退回" in html)
+    check("退回预览无确认提交按钮", "/migration/commit" not in html)
+    with app.app_context():
+        from app.db import get_db
+        conn = get_db()
+        before = conn.execute(
+            "SELECT ref, edition, page_start FROM entries "
+            "WHERE kind='eval' ORDER BY ref, edition").fetchall()
+        n_batch = conn.execute(
+            "SELECT COUNT(*) c FROM migration_batches WHERE status='rejected'"
+        ).fetchone()["c"]
+    check("退回批次已留痕", n_batch >= 1, str(n_batch))
+    # 整批退回后清单原样（含本来就能迁的 E202/E205 也不动）
+    with app.app_context():
+        from app.db import get_db
+        conn = get_db()
+        after = conn.execute(
+            "SELECT ref, edition, page_start FROM entries "
+            "WHERE kind='eval' ORDER BY ref, edition").fetchall()
+        check("退回后清单原样保留",
+              [tuple(x) for x in before] == [tuple(x) for x in after])
+        n_jia = conn.execute(
+            "SELECT COUNT(*) c FROM entries WHERE kind='eval' AND edition='甲编'"
+        ).fetchone()["c"]
+        check("甲编引文一条未少（5 条）", n_jia == 5, str(n_jia))
+
+    print("== 12. 提交前换表：版本号变化 -> 拒绝并保留清单 ==")
+    # 重新载入成功场景，拿到一份可提交的计划
+    client.post("/samples/migration/sample_eval_migration_ok.csv",
+                follow_redirects=True)
+    with app.app_context():
+        from app.db import get_db
+        from app.logic import plan_migration, get_active_version_id
+        conn = get_db()
+        vid = get_active_version_id(conn)
+        plan = plan_migration(conn, vid, "1936-01", "甲编", "丙编")
+        fingerprint_ok = plan["fingerprint"]
+    # 提交前先换表（v1 成为新生效版本）
+    upload(client, "/mapping/upload", sample("sample_mapping_v1.csv"),
+           note="提交前换表")
+    with app.app_context():
+        from app.db import get_db
+        from app.logic import get_active_version_id
+        new_vid = get_active_version_id(get_db())
+    check("换表后生效版本变化", new_vid != vid)
+    r = client.post("/migration/commit", data={
+        "issue": "1936-01", "src_edition": "甲编", "dst_edition": "丙编",
+        "mapping_version": str(vid), "fingerprint": fingerprint_ok,
+    }, follow_redirects=True)
+    check("换表后提交被拒绝并提示重试", "请重试迁移" in body(r)
+          and "对照" in body(r))
+    with app.app_context():
+        from app.db import get_db
+        conn = get_db()
+        n_jia = conn.execute(
+            "SELECT COUNT(*) c FROM entries WHERE kind='eval' AND edition='甲编'"
+        ).fetchone()["c"]
+        check("拒绝后甲编引文保留（4 条）", n_jia == 4, str(n_jia))
+
+    print("== 13. 提交前两版引文变动：指纹变化 -> 拒绝并保留清单 ==")
+    # 恢复迁移对照并重新试算
+    client.post("/samples/migration/sample_eval_migration_ok.csv",
+                follow_redirects=True)
+    with app.app_context():
+        from app.db import get_db
+        from app.logic import plan_migration, get_active_version_id
+        conn = get_db()
+        vid = get_active_version_id(conn)
+        plan = plan_migration(conn, vid, "1936-01", "甲编", "丙编")
+        fingerprint_ok = plan["fingerprint"]
+    # 试算后、提交前替换评测引文（模拟他人改表）
+    upload(client, "/upload/eval",
+           "编号,报期,影印版,起始页,终止页\nE999,1936-01,甲编,1,1\n")
+    r = client.post("/migration/commit", data={
+        "issue": "1936-01", "src_edition": "甲编", "dst_edition": "丙编",
+        "mapping_version": str(vid), "fingerprint": fingerprint_ok,
+    }, follow_redirects=True)
+    check("引文变动后提交被拒绝并提示重试", "请重试迁移" in body(r)
+          and "引文" in body(r))
+    with app.app_context():
+        from app.db import get_db
+        conn = get_db()
+        refs = [r["ref"] for r in conn.execute(
+            "SELECT ref FROM entries WHERE kind='eval' ORDER BY ref").fetchall()]
+        check("拒绝后清单为换入的新表（E999），未被迁移覆盖",
+              refs == ["E999"], str(refs))
+
+    print("== 14. 参数校验与边界 ==")
+    client.post("/samples/migration/sample_eval_migration_ok.csv",
+                follow_redirects=True)
+    r = client.post("/migration/preview", data={
+        "issue": "1936-01", "src_edition": "甲编", "dst_edition": "甲编",
+    }, follow_redirects=True)
+    check("原/目标影印版相同被拒绝", "不能相同" in body(r))
+    # 乙编在 1936-01 期下没有对照页 -> 全部找不到等价区间，整批退回
+    r = client.post("/migration/preview", data={
+        "issue": "1936-01", "src_edition": "甲编", "dst_edition": "乙编",
+    })
+    check("目标版无可用页段时整批退回", "整批退回" in body(r)
+          and "找不到" in body(r))
+    # 原影印版本身没有引文 -> 参数级报错，不生成批次
+    r = client.post("/migration/preview", data={
+        "issue": "1936-01", "src_edition": "乙编", "dst_edition": "丙编",
+    }, follow_redirects=True)
+    check("原版无引文时报错", "没有评测引文" in body(r))
+    r = client.post("/migration/preview", data={
+        "issue": "", "src_edition": "", "dst_edition": "",
+    }, follow_redirects=True)
+    check("缺参数被拒绝", "请选择报期" in body(r))
+    html = body(client.get("/"))
+    check("看板出现迁移入口与批次表", "评测引文影印版迁移" in html
+          and "迁移试算" in html)
+    check("看板含迁移样例按钮", "迁移演示样例" in html)
+    # 恢复标准样例，页面打开即原有演示态
+    client.post("/samples/load", follow_redirects=True)
+
     print("\n结果：%d 通过，%d 失败" % (PASS, FAIL))
     sys.exit(1 if FAIL else 0)
 

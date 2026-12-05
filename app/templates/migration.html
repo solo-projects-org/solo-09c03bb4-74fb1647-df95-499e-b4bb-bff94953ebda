@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>影印版引文迁移试算 - 报纸摘录隔离评测</title>
+  <style>
+    :root { --border: #d0d7de; --bg: #f6f8fa; --red: #cf222e; --green:#1a7f37; --amber:#9a6700; --blue:#0969da; }
+    * { box-sizing: border-box; }
+    body { font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+           margin: 0; padding: 24px; color: #1f2328; background: #fff; }
+    h1 { font-size: 22px; margin: 0 0 4px; }
+    h2 { font-size: 16px; margin: 24px 0 10px; border-left: 4px solid var(--blue); padding-left: 8px; }
+    .sub { color: #57606a; font-size: 13px; margin-bottom: 16px; }
+    table { border-collapse: collapse; width: 100%; font-size: 13px; margin-top: 8px; }
+    th, td { border: 1px solid var(--border); padding: 6px 8px; text-align: left; vertical-align: top; }
+    th { background: var(--bg); }
+    .tag { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; white-space: nowrap; }
+    .tag-merge { background: #fff8c5; color: var(--amber); }
+    .tag-move { background: #dafbe1; color: var(--green); }
+    .tag-error { background: #ffebe9; color: var(--red); }
+    .flash { padding: 10px 14px; border-radius: 6px; margin: 8px 0; font-size: 13px; }
+    .flash.ok { background: #dafbe1; border: 1px solid #aceebb; }
+    .flash.error { background: #ffebe9; border: 1px solid #ffcecb; }
+    button, .btn { font-size: 13px; padding: 6px 12px; border: 1px solid var(--border); border-radius: 6px;
+            background: #f6f8fa; cursor: pointer; text-decoration: none; color: #1f2328; display: inline-block; }
+    button.primary, .btn.primary { background: var(--blue); border-color: var(--blue); color: #fff; }
+    button.danger { color: var(--red); border-color: var(--red); }
+    code { background: var(--bg); padding: 1px 5px; border-radius: 4px; }
+    .muted { color: #57606a; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <h1>影印版引文迁移试算</h1>
+  <div class="sub">
+    报期 <code>{{ plan.issue }}</code>：原影印版 <code>{{ plan.src_edition }}</code>
+    → 目标影印版 <code>{{ plan.dst_edition }}</code>；
+    依据生效对照 <code>#{{ plan.mapping_version }}</code>。
+  </div>
+
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% for category, message in messages %}
+      <div class="flash {{ category }}">{{ message }}</div>
+    {% endfor %}
+  {% endwith %}
+
+  {% if plan.errors %}
+    <h2>退回原因（涉及题号：{{ plan.errors | map(attribute='ref') | join('、') }}）</h2>
+    <table>
+      <tr><th>题号</th><th>退回原因</th></tr>
+      {% for e in plan.errors %}
+      <tr>
+        <td><span class="tag tag-error">{{ e.ref }}</span></td>
+        <td>{{ e.reason }}</td>
+      </tr>
+      {% endfor %}
+    </table>
+    <p class="muted">整批退回：任何一条不满足条件都不会迁入，原影印版与目标影印版引文均保持原样
+       （退回批次 #{{ batch_id }} 已留痕）。</p>
+  {% endif %}
+
+  <h2>逐条试算结果（共 {{ plan.actions | length }} 条可迁入
+      {% if plan.errors %}，另有 {{ plan.errors | length }} 条退回{% endif %}）</h2>
+  <table>
+    <tr>
+      <th>题号</th><th>处置</th><th>原版影印页</th><th>底本页序列（逐页，重复照算）</th>
+      <th>目标版连续页段</th><th>说明</th>
+    </tr>
+    {% for a in plan.actions %}
+    <tr>
+      <td>{{ a.ref }}</td>
+      <td>
+        {% if a.kind == 'merge' %}
+          <span class="tag tag-merge">同题号合并保留</span>
+        {% else %}
+          <span class="tag tag-move">迁入</span>
+        {% endif %}
+      </td>
+      <td>{{ a.src_start }}–{{ a.src_end }}</td>
+      <td>{{ a.base_seq | join('、') }}</td>
+      <td>{{ a.dst_start }}–{{ a.dst_end }}</td>
+      <td>
+        {% if a.kind == 'merge' %}
+          目标版已有同题号且底本页序列完全相同，原样保留目标版那条，不重复写入。
+        {% else %}
+          多段命中时已取起页最小的一段。
+        {% endif %}
+      </td>
+    </tr>
+    {% else %}
+    <tr><td colspan="6" class="muted">没有可迁入的引文。</td></tr>
+    {% endfor %}
+  </table>
+
+  {% if plan.ok %}
+  <h2>确认提交</h2>
+  <p>提交将在单事务内：撤下原影印版「{{ plan.src_edition }}」的全部评测引文，
+     按上表把引文写入目标影印版「{{ plan.dst_edition }}」（同题号同序列的保留目标版原条目）。
+     训练摘录不受影响，仍按底本页筛查。</p>
+  <form method="post" action="{{ url_for('main.migration_commit') }}">
+    <input type="hidden" name="issue" value="{{ plan.issue }}">
+    <input type="hidden" name="src_edition" value="{{ plan.src_edition }}">
+    <input type="hidden" name="dst_edition" value="{{ plan.dst_edition }}">
+    <input type="hidden" name="mapping_version" value="{{ plan.mapping_version }}">
+    <input type="hidden" name="fingerprint" value="{{ plan.fingerprint }}">
+    <button class="primary" type="submit"
+            onclick="return confirm('确认提交迁移？提交后原影印版引文将被撤下。');">
+      确认提交迁移
+    </button>
+    <a class="btn" href="{{ url_for('main.index') }}">放弃，返回看板</a>
+  </form>
+  <p class="muted">
+    提交前若生效对照表被更换、或这两版评测引文被改动，提交将被拒绝并提示重试，现有清单原样保留。
+  </p>
+  {% else %}
+  <p><a class="btn primary" href="{{ url_for('main.index') }}">返回看板</a></p>
+  {% endif %}
+</body>
+</html>

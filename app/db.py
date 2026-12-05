@@ -31,8 +31,22 @@ CREATE TABLE IF NOT EXISTS mapping_entries (
     base_page  INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS migration_batches (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at    TEXT NOT NULL,
+    issue         TEXT NOT NULL,
+    src_edition   TEXT NOT NULL,
+    dst_edition   TEXT NOT NULL,
+    status        TEXT NOT NULL CHECK (status IN ('applied', 'rejected', 'stale')),
+    mapping_version INTEGER,
+    note          TEXT DEFAULT '',
+    reject_reason TEXT DEFAULT '',
+    plan_json     TEXT DEFAULT ''
+);
+
 CREATE INDEX IF NOT EXISTS idx_entries_issue_kind ON entries(issue, kind);
 CREATE INDEX IF NOT EXISTS idx_mapping_version    ON mapping_entries(version_id);
+CREATE INDEX IF NOT EXISTS idx_migration_batches  ON migration_batches(issue);
 """
 
 

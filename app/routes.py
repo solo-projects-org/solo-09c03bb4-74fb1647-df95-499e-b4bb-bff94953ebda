@@ -17,12 +17,17 @@ from flask import (
 
 from . import db
 from .logic import (
+    MigrationError,
     UploadError,
+    apply_migration,
     classify,
+    eval_fingerprint,
     get_active_version_id,
     parse_list_csv,
     parse_mapping_csv,
+    plan_migration,
     qualified_refs,
+    record_migration_batch,
     replace_entries,
     swap_mapping,
 )
@@ -43,6 +48,13 @@ SAMPLE_MAPPINGS = {
     "sample_mapping_v1.csv": "样例对照 v1（T001、T002 隔离，T003 合格）",
     "sample_mapping_v2.csv": "样例对照 v2（T002 解除隔离，T004 由待核转合格）",
     "sample_mapping_v3_conflict.csv": "样例对照 v3（含冲突，应整表退回）",
+    "sample_mapping_migration.csv": "迁移样例对照（1936-01 含甲编/丙编，1936-02 含乙编）",
+}
+
+# 迁移场景样例：评测引文文件名 -> 说明
+SAMPLE_MIGRATION_EVALS = {
+    "sample_eval_migration_ok.csv": "迁移成功场景（含合并、重复页、多段取最小）",
+    "sample_eval_migration_conflict.csv": "迁移整批退回场景（缺对照 / 无等价区间 / 同题序列不同）",
 }
 
 
@@ -66,6 +78,17 @@ def _dashboard_data():
     versions = conn.execute(
         "SELECT * FROM mapping_versions ORDER BY id DESC"
     ).fetchall()
+    # 迁移表单选项：按报期分组的影印版（仅列有评测引文的组合）
+    edition_rows = conn.execute(
+        "SELECT DISTINCT issue, edition FROM entries WHERE kind = 'eval' "
+        "ORDER BY issue, edition"
+    ).fetchall()
+    editions_by_issue = {}
+    for r in edition_rows:
+        editions_by_issue.setdefault(r["issue"], []).append(r["edition"])
+    migration_batches = conn.execute(
+        "SELECT * FROM migration_batches ORDER BY id DESC LIMIT 20"
+    ).fetchall()
     return dict(
         data=data,
         active_version=version,
@@ -73,6 +96,9 @@ def _dashboard_data():
         versions=versions,
         status_labels=STATUS_LABELS,
         sample_mappings=SAMPLE_MAPPINGS,
+        editions_by_issue=editions_by_issue,
+        migration_batches=migration_batches,
+        sample_migration_evals=SAMPLE_MIGRATION_EVALS,
     )
 
 
@@ -283,3 +309,145 @@ def _with_bom(generator):
     yield "﻿"
     for chunk in generator:
         yield chunk
+
+
+# ---------------------------------------------------------------------------
+# 影印版引文迁移
+# ---------------------------------------------------------------------------
+
+def _migration_form():
+    issue = (request.form.get("issue") or "").strip()
+    src = (request.form.get("src_edition") or "").strip()
+    dst = (request.form.get("dst_edition") or "").strip()
+    return issue, src, dst
+
+
+@bp.route("/migration/preview", methods=["POST"])
+def migration_preview():
+    """试算迁移：不落库；退回场景同步留痕一条 rejected 批次。"""
+    conn = db.get_db()
+    issue, src, dst = _migration_form()
+    if not issue or not src or not dst:
+        flash("请选择报期、原影印版和目标影印版。", "error")
+        return redirect(url_for("main.index"))
+    version_id = get_active_version_id(conn)
+    if version_id is None:
+        flash("还没有生效的页码对照表，无法试算迁移。", "error")
+        return redirect(url_for("main.index"))
+    try:
+        plan = plan_migration(conn, version_id, issue, src, dst)
+    except MigrationError as exc:
+        flash("无法试算迁移：%s" % exc, "error")
+        return redirect(url_for("main.index"))
+
+    batch_id = None
+    if not plan["ok"]:
+        # 整批退回：留痕，但清单原样保留
+        reason = "；".join("%s：%s" % (e["ref"], e["reason"]) for e in plan["errors"])
+        with conn:
+            batch_id = record_migration_batch(conn, plan, "rejected", reason)
+        flash("迁移整批退回（批次 #%d），现有评测清单未改动。" % batch_id, "error")
+    return render_template(
+        "migration.html",
+        plan=plan,
+        batch_id=batch_id,
+    )
+
+
+@bp.route("/migration/commit", methods=["POST"])
+def migration_commit():
+    """确认提交：先做并发校验（对照版本 / 两版引文指纹），再事务内落库。"""
+    conn = db.get_db()
+    issue, src, dst = _migration_form()
+    try:
+        preview_version = int(request.form.get("mapping_version", ""))
+    except (TypeError, ValueError):
+        flash("提交参数缺失，请重新试算迁移。", "error")
+        return redirect(url_for("main.index"))
+    preview_fingerprint = request.form.get("fingerprint", "")
+
+    active_version = get_active_version_id(conn)
+    if active_version != preview_version:
+        flash(
+            "生效对照已由 #%d 换为 #%d，请重试迁移；现有评测清单未改动。"
+            % (preview_version, active_version),
+            "error",
+        )
+        return redirect(url_for("main.index"))
+    current_fingerprint = eval_fingerprint(conn, issue, src, dst)
+    if current_fingerprint != preview_fingerprint:
+        flash(
+            "报期 %s 的「%s / %s」两版引文在试算后已变动，请重试迁移；"
+            "现有评测清单未改动。" % (issue, src, dst),
+            "error",
+        )
+        return redirect(url_for("main.index"))
+
+    # 防御性重算：指纹一致前提下重新试算，仍失败则拒绝写入
+    try:
+        plan = plan_migration(conn, active_version, issue, src, dst)
+    except MigrationError as exc:
+        flash("无法提交迁移：%s；现有评测清单未改动。" % exc, "error")
+        return redirect(url_for("main.index"))
+    if not plan["ok"]:
+        reason = "；".join("%s：%s" % (e["ref"], e["reason"]) for e in plan["errors"])
+        with conn:
+            record_migration_batch(conn, plan, "rejected", reason)
+        flash("迁移整批退回：%s。现有评测清单未改动。" % reason, "error")
+        return redirect(url_for("main.index"))
+
+    try:
+        with conn:
+            inserted = apply_migration(conn, plan)
+            batch_id = record_migration_batch(
+                conn, plan, "applied",
+                note="迁入 %d 条，合并保留 %d 条"
+                     % (inserted, len(plan["actions"]) - inserted),
+            )
+    except Exception as exc:  # 任何异常整体回滚，不留半截数据
+        conn.rollback()
+        flash("迁移提交失败：%s；现有评测清单未改动。" % exc, "error")
+        return redirect(url_for("main.index"))
+    flash(
+        "迁移成功（批次 #%d）：原影印版「%s」引文已撤下，目标影印版「%s」"
+        "新增 %d 条、同题号同序列保留 %d 条；训练摘录仍按底本页筛查。"
+        % (batch_id, src, dst, inserted, len(plan["actions"]) - inserted),
+        "ok",
+    )
+    return redirect(url_for("main.index"))
+
+
+@bp.route("/samples/migration/<filename>", methods=["POST"])
+def load_migration_sample(filename):
+    """载入迁移演示场景：替换评测引文为指定样例，并载入迁移专用对照。"""
+    if filename not in SAMPLE_MIGRATION_EVALS:
+        flash("未知迁移样例：%s" % filename, "error")
+        return redirect(url_for("main.index"))
+    try:
+        with open(os.path.join(SAMPLE_DIR, filename), "rb") as fh:
+            evals = parse_list_csv(fh.read())
+        with open(
+            os.path.join(SAMPLE_DIR, "sample_mapping_migration.csv"), "rb"
+        ) as fh:
+            mapping = parse_mapping_csv(fh.read())
+        conn = db.get_db()
+        conn.execute("BEGIN")
+        replace_entries(conn, "eval", evals)
+        conn.commit()
+        version_id, reason = swap_mapping(
+            conn, mapping, note=SAMPLE_MAPPINGS["sample_mapping_migration.csv"]
+        )
+    except (OSError, UploadError) as exc:
+        db.get_db().rollback()
+        flash("迁移样例载入失败：%s" % exc, "error")
+        return redirect(url_for("main.index"))
+    if reason:
+        flash("迁移样例对照冲突被退回：%s" % reason, "error")
+    else:
+        flash(
+            "迁移样例已载入：评测引文 %d 条、生效对照 #%d。可在下方选择"
+            "报期 1936-01、原影印版「甲编」、目标影印版「丙编」试算。"
+            % (len(evals), version_id),
+            "ok",
+        )
+    return redirect(url_for("main.index"))
